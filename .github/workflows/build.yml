@@ -39,7 +39,7 @@ jobs:
           mkdir -p dist
           cp "$LIB" dist/ASCIIOverlay.dylib
           file dist/ASCIIOverlay.dylib
-          xcrun lipo -verify_arch arm64 dist/ASCIIOverlay.dylib
+          xcrun lipo dist/ASCIIOverlay.dylib -verify_arch arm64
           xcrun otool -hv dist/ASCIIOverlay.dylib
           xcrun otool -L dist/ASCIIOverlay.dylib | tee dist/dependencies.txt
           if grep -Ei 'substrate|ellekit|libhooker' dist/dependencies.txt; then
