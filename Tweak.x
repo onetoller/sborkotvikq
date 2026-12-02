@@ -7,6 +7,7 @@
 #import <CoreImage/CoreImage.h>
 #import <CoreVideo/CoreVideo.h>
 #import <ReplayKit/ReplayKit.h>
+#import <ImageIO/ImageIO.h>
 #import <stdint.h>
 #import <string.h>
 
@@ -156,6 +157,48 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
     return result;
 }
 
+// A small visible 2x2 colour marker in the live overlay is a feedback guard.
+// This is not an attempt to hide the overlay from the system recorder.
+static unsigned MarkerColor(const uint8_t *p) {
+    unsigned r=p[0],g=p[1],b=p[2];
+    if (r>185 && g<70 && b>185) return 1;
+    if (r<70 && g>185 && b<70) return 2;
+    if (r<70 && g>185 && b>185) return 4;
+    if (r>185 && g<70 && b<70) return 8;
+    return 0;
+}
+static BOOL HasFeedbackMarker(CGImageRef image) {
+    enum { N=192 };
+    NSMutableData *data=[NSMutableData dataWithLength:N*N*4];
+    if (!ReadRGBA(image,data.mutableBytes,N,N)) return YES; // fail closed
+    const uint8_t *p=data.bytes;
+    // Search all rotations/reflections, permitting different horizontal/vertical scale.
+    for (int y=0;y<N-2;y++) for (int x=0;x<N-2;x++) {
+        unsigned a=MarkerColor(p+(y*N+x)*4);
+        if (!a) continue;
+        for (int dx=2;dx<=13 && x+dx<N;dx++) {
+            unsigned b=MarkerColor(p+(y*N+x+dx)*4);
+            if (!b || b==a || (a|b)==9 || (a|b)==6) continue;
+            for (int dy=2;dy<=13 && y+dy<N;dy++) {
+                unsigned c=MarkerColor(p+((y+dy)*N+x)*4);
+                unsigned d=MarkerColor(p+((y+dy)*N+x+dx)*4);
+                if ((a|b|c|d)==15 && ((a|d)==9 || (a|d)==6)) return YES;
+            }
+        }
+    }
+    return NO;
+}
+static UIView *FeedbackMarker(void) {
+    UIView *v=[[UIView alloc] initWithFrame:CGRectMake(0,0,32,32)];
+    v.userInteractionEnabled=NO;
+    NSArray *colors=@[UIColor.magentaColor,UIColor.greenColor,UIColor.cyanColor,UIColor.redColor];
+    for (NSUInteger i=0;i<4;i++) {
+        UIView *cell=[[UIView alloc] initWithFrame:CGRectMake((i%2)*16,(i/2)*16,16,16)];
+        cell.backgroundColor=colors[i]; cell.userInteractionEnabled=NO; [v addSubview:cell];
+    }
+    return v;
+}
+
 // Only public, unprotected AVPlayerItem video outputs. No screen-wide capture.
 @interface ZRVideoEntry : NSObject
 @property(nonatomic,strong) AVPlayerItem *item;
@@ -287,6 +330,9 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
 @property(nonatomic,copy) NSString *probeDiagnostic;
 @property(nonatomic,strong) UIImage *probePreview;
 @property(nonatomic,copy) void (^probeRequested)(void);
+@property(nonatomic,copy) void (^liveRequested)(void);
+@property(nonatomic) BOOL liveActive;
+@property(nonatomic,copy) NSString *liveDiagnostic;
 @property(nonatomic,copy) void (^changed)(ZRSettings);
 @property(nonatomic,copy) void (^closed)(void);
 @property(nonatomic,strong) UIStackView *stack;
@@ -331,6 +377,14 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
     UILabel *diag=[self label:[NSString stringWithFormat:@"Диагностика видео (до открытия меню):\n%@",self.videoDiagnostic?:@"Нет данных. Включите обработку видео и откройте ролик."]];
     diag.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     [self.stack addArrangedSubview:diag];
+    UILabel *liveNote=[self label:@"ReplayKit Live — экспериментальный живой захват с системным разрешением. Цветная метка в углу проверяет самозахват. Если метка попадёт в кадр, режим остановится без мерцания и вернётся к UIKit. Кадры не записываются и не отправляются; микрофон выключен."];
+    liveNote.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    [self.stack addArrangedSubview:liveNote];
+    UIButton *live=[UIButton buttonWithType:UIButtonTypeSystem];
+    [live setTitle:self.liveActive?@"Остановить ReplayKit Live":@"Запустить ReplayKit Live" forState:UIControlStateNormal];
+    [live addTarget:self action:@selector(toggleLive:) forControlEvents:UIControlEventTouchUpInside];
+    [self.stack addArrangedSubview:live];
+    [self.stack addArrangedSubview:[self label:self.liveDiagnostic?:@"ReplayKit Live: выключен."]];
     UILabel *probeNote=[self label:@"Тест ReplayKit: временно отключает ASCII-слой, запрашивает системное разрешение и получает несколько кадров в течение 4 секунд. Микрофон не используется. Кадры не сохраняются и не отправляются. После теста снова откройте меню тремя пальцами."];
     probeNote.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     [self.stack addArrangedSubview:probeNote];
@@ -362,6 +416,7 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
 }
 - (void)reset:(id)sender { (void)sender; self.config=Defaults(); [self syncControls]; if (self.changed) self.changed(self.config); }
 - (void)done:(id)sender { (void)sender; if (self.closed) self.closed(); }
+- (void)toggleLive:(id)sender { (void)sender; if (self.liveRequested) self.liveRequested(); }
 - (void)runProbe:(id)sender { (void)sender; if (self.probeRequested) self.probeRequested(); }
 @end
 
@@ -394,6 +449,18 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
 @property(nonatomic,strong) CIContext *probeContext;
 @property(nonatomic) NSUInteger probeFrames;
 @property(nonatomic) BOOL probeStarted;
+@property(nonatomic,strong) NSUUID *liveToken;
+@property(nonatomic) BOOL liveStarted, liveStopping;
+@property(nonatomic,strong) CIContext *liveContext;
+@property(nonatomic,copy) NSString *liveDiagnostic;
+@property(nonatomic,strong) UIView *feedbackMarker;
+@property(nonatomic) CFTimeInterval liveLastFrame;
+@property(nonatomic) NSUInteger liveFrames;
+- (void)beginLive;
+- (void)stopLive:(NSString *)message;
+- (BOOL)prepareOverlay:(UIWindow *)source;
+- (void)renderSample:(NSData *)sample cols:(NSUInteger)cols rows:(NSUInteger)rows config:(ZRSettings)config size:(CGSize)size live:(BOOL)live;
+- (void)consumeLivePixel:(CVPixelBufferRef)pixel orientation:(NSInteger)orientation token:(NSUUID *)token;
 - (void)beginProbe;
 - (void)finishProbe:(NSUUID *)token message:(NSString *)message;
 - (void)cancelProbe;
@@ -424,6 +491,7 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
     self.overlay.hidden = YES;
     self.overlay = nil;
     self.imageView = nil;
+    self.feedbackMarker = nil;
     self.source = nil;
 }
 - (void)attachGesture:(UIWindow *)window {
@@ -440,7 +508,7 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
     if (!self.menuWindow) return;
     UIWindow *original=self.gestureWindow; self.menuWindow.hidden=YES; self.menuWindow=nil;
     if (original && !original.hidden) [original makeKeyWindow];
-    self.nextFrame=0;
+    self.nextFrame=0; self.liveLastFrame=CACurrentMediaTime();
 }
 - (void)openSettings:(UITapGestureRecognizer *)tap {
     if (tap.state!=UIGestureRecognizerStateRecognized || self.menuWindow || self.probeToken) return;
@@ -449,15 +517,128 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
     UIWindow *menu=[[UIWindow alloc] initWithWindowScene:window.windowScene]; menu.frame=window.frame; menu.windowLevel=window.windowLevel+2;
     ZRSettingsView *vc=[ZRSettingsView new]; vc.config=self.config; vc.videoDiagnostic=self.config.video?self.videoSampler.diagnostic:@"Обработка видео выключена";
     __weak typeof(self) weakSelf=self;
-    vc.changed=^(ZRSettings c) { ZRLiveASCIIController *owner=weakSelf; if (!owner) return; owner.config=c; SaveSettings(c); owner.displayLink.preferredFramesPerSecond=c.enabled?c.fps:10; };
+    vc.changed=^(ZRSettings c) { ZRLiveASCIIController *owner=weakSelf; if (!owner) return; owner.config=c; SaveSettings(c); owner.displayLink.preferredFramesPerSecond=c.enabled?c.fps:10; if (!c.enabled && owner.liveToken) [owner stopLive:@"ReplayKit Live остановлен: фильтр выключен."]; };
     vc.closed=^{ [weakSelf closeSettings]; };
     vc.probeDiagnostic=self.probeDiagnostic;
     vc.probePreview=self.probePreview;
     vc.probeRequested=^{ [weakSelf beginProbe]; };
+    vc.liveActive=self.liveToken!=nil;
+    vc.liveDiagnostic=self.liveDiagnostic;
+    vc.liveRequested=^{ ZRLiveASCIIController *owner=weakSelf; if (!owner) return;
+        if (owner.liveToken) { [owner stopLive:@"ReplayKit Live выключен пользователем."]; [owner closeSettings]; }
+        else [owner beginLive];
+    };
     menu.rootViewController=vc; self.menuWindow=menu; [menu makeKeyAndVisible];
 }
+- (void)beginLive {
+    if (self.liveToken || self.probeToken || self.liveStopping) return;
+    RPScreenRecorder *recorder=RPScreenRecorder.sharedRecorder;
+    [self closeSettings];
+    if (!self.config.enabled || !recorder.available || recorder.recording) {
+        self.liveDiagnostic=@"ReplayKit Live недоступен. Включите фильтр и остановите другую запись экрана."; return;
+    }
+    NSUUID *token=[NSUUID UUID]; self.liveToken=token; self.liveStarted=NO;
+    self.liveFrames=0; self.liveLastFrame=CACurrentMediaTime();
+    self.liveDiagnostic=@"ReplayKit Live: запрос системного разрешения…";
+    self.liveContext=[CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}];
+    [self removeOverlay]; [self.videoSampler reset];
+    recorder.microphoneEnabled=NO; recorder.cameraEnabled=NO;
+    __weak typeof(self) weakSelf=self;
+    __block BOOL pending=NO;
+    [recorder startCaptureWithHandler:^(CMSampleBufferRef buffer,RPSampleBufferType type,NSError *error) {
+        if (error) { dispatch_async(dispatch_get_main_queue(),^{
+            ZRLiveASCIIController *owner=weakSelf;
+            if (owner.liveToken==token) [owner stopLive:[NSString stringWithFormat:@"ReplayKit: %@",error.localizedDescription]];
+        }); return; }
+        if (type!=RPSampleBufferTypeVideo || !buffer) return;
+        CVPixelBufferRef pixel=CMSampleBufferGetImageBuffer(buffer); if (!pixel) return;
+        @synchronized(token) { if (pending) return; pending=YES; }
+        NSNumber *tag=(__bridge NSNumber *)CMGetAttachment(buffer,(__bridge CFStringRef)RPVideoSampleOrientationKey,NULL);
+        NSInteger orientation=[tag isKindOfClass:NSNumber.class]?tag.integerValue:1;
+        CVPixelBufferRetain(pixel);
+        dispatch_async(dispatch_get_main_queue(),^{
+            ZRLiveASCIIController *owner=weakSelf;
+            if (owner.liveToken==token && owner.liveStarted) [owner consumeLivePixel:pixel orientation:orientation token:token];
+            CVPixelBufferRelease(pixel);
+            @synchronized(token) { pending=NO; }
+        });
+    } completionHandler:^(NSError *error) {
+        dispatch_async(dispatch_get_main_queue(),^{
+            ZRLiveASCIIController *owner=weakSelf;
+            if (!owner || owner.liveToken!=token) {
+                if (!error) [recorder stopCaptureWithHandler:^(NSError *ignored){ (void)ignored; dispatch_async(dispatch_get_main_queue(),^{ weakSelf.liveStopping=NO; }); }];
+                else owner.liveStopping=NO;
+                return;
+            }
+            if (error) { owner.liveToken=nil; owner.liveContext=nil; owner.liveDiagnostic=[NSString stringWithFormat:@"ReplayKit не запустился: %@",error.localizedDescription]; return; }
+            owner.liveStarted=YES; owner.liveLastFrame=CACurrentMediaTime();
+            owner.liveDiagnostic=@"ReplayKit Live: захват запущен, проверка самозахвата.";
+        });
+    }];
+}
+- (void)stopLive:(NSString *)message {
+    if (!self.liveToken) return;
+    BOOL started=self.liveStarted; self.liveToken=nil; self.liveStarted=NO;
+    self.liveContext=nil; self.liveStopping=YES;
+    self.liveDiagnostic=message?:@"ReplayKit Live остановлен.";
+    [self removeOverlay]; self.nextFrame=0;
+    // If consent is still pending, its completion handler performs cleanup.
+    if (started) {
+        __weak typeof(self) weakSelf=self;
+        [RPScreenRecorder.sharedRecorder stopCaptureWithHandler:^(NSError *error){
+            dispatch_async(dispatch_get_main_queue(),^{
+                ZRLiveASCIIController *owner=weakSelf; owner.liveStopping=NO;
+                if (error) owner.liveDiagnostic=[NSString stringWithFormat:@"%@ Ошибка остановки: %@",owner.liveDiagnostic,error.localizedDescription];
+            });
+        }];
+    }
+}
+- (void)consumeLivePixel:(CVPixelBufferRef)pixel orientation:(NSInteger)orientation token:(NSUUID *)token {
+    if (self.liveToken!=token || self.menuWindow || !self.config.enabled || UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) return;
+    UIWindow *source=[self activeSource]; if (!source) return;
+    CFTimeInterval now=CACurrentMediaTime(); self.liveLastFrame=now;
+    if (self.busy || now<self.nextFrame) return;
+    self.nextFrame=now+1.0/self.config.fps-0.002;
+    if (![self prepareOverlay:source]) return;
+    CGSize size=source.bounds.size;
+    CIImage *input=[CIImage imageWithCVPixelBuffer:pixel];
+    CGRect extent=input.extent;
+    if (orientation>=2 && orientation<=8) {
+        CIImage *oriented=[input imageByApplyingOrientation:(int)orientation];
+        if ((oriented.extent.size.width>oriented.extent.size.height)==(size.width>size.height)) input=oriented;
+    }
+    extent=input.extent;
+    if ((extent.size.width>extent.size.height)!=(size.width>size.height)) {
+        UIInterfaceOrientation io=source.windowScene.interfaceOrientation;
+        input=[input imageByApplyingOrientation:io==UIInterfaceOrientationLandscapeRight?8:6];
+        extent=input.extent;
+    }
+    if (CGRectIsEmpty(extent) || CGRectIsInfinite(extent)) return;
+    // Downscale on the CI path before allocating a CGImage. Keep enough pixels for guard detection.
+    ZRSettings config=self.config;
+    static const CGFloat widths[]={8.5,5.5,4.0,3.0}, heights[]={14.0,9.0,6.6,5.0};
+    NSUInteger cols=MIN(180,MAX(1,(NSUInteger)round(size.width/widths[config.detail])));
+    NSUInteger rows=MIN(210,MAX(1,(NSUInteger)round(size.height/heights[config.detail])));
+    CGFloat scale=MIN(1.0,512.0/MIN(extent.size.width,extent.size.height));
+    input=[input imageByApplyingTransform:CGAffineTransformMakeTranslation(-extent.origin.x,-extent.origin.y)];
+    input=[input imageByApplyingTransform:CGAffineTransformMakeScale(scale,scale)];
+    CGImageRef image=[self.liveContext createCGImage:input fromRect:input.extent];
+    if (!image) return;
+    BOOL feedback=HasFeedbackMarker(image);
+    if (feedback) {
+        CGImageRelease(image);
+        [self stopLive:[NSString stringWithFormat:@"Самозахват обнаружен после %lu кадров. ReplayKit захватывает ASCII-слой. Возврат к UIKit.",(unsigned long)self.liveFrames]];
+        return;
+    }
+    NSMutableData *data=[NSMutableData dataWithLength:cols*rows*4];
+    BOOL ok=ReadRGBA(image,data.mutableBytes,cols,rows); CGImageRelease(image);
+    if (!ok) return;
+    self.liveFrames++;
+    self.liveDiagnostic=[NSString stringWithFormat:@"ReplayKit Live: %lu кадров обработано; самозахват не обнаружен.",(unsigned long)self.liveFrames];
+    [self renderSample:data cols:cols rows:rows config:config size:size live:YES];
+}
 - (void)beginProbe {
-    if (self.probeToken) return;
+    if (self.probeToken || self.liveToken || self.liveStopping) { [self closeSettings]; return; }
     RPScreenRecorder *recorder=RPScreenRecorder.sharedRecorder;
     self.probePreview=nil;
     self.probeFrames=0;
@@ -555,17 +736,8 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
     [self closeSettings]; [self attachGesture:nil]; [self.videoSampler reset];
     [self removeOverlay];
 }
-- (void)tick:(CADisplayLink *)link {
-    if (self.menuWindow || self.probeToken) return;
-    UIWindow *source=[self activeSource];
-    if (!source || !source.windowScene) { if (self.overlay) [self removeOverlay]; [self attachGesture:nil]; [self.videoSampler reset]; return; }
-    [self attachGesture:source];
-    ZRSettings config=self.config;
-    if (!config.enabled) { if (self.overlay) [self removeOverlay]; return; }
-    if (self.busy || link.timestamp < self.nextFrame) return;
-    self.nextFrame=link.timestamp+1.0/config.fps-0.002;
-    CGSize size=source.bounds.size;
-    if (size.width<1 || size.height<1) return;
+- (BOOL)prepareOverlay:(UIWindow *)source {
+    if (!source.windowScene || source.bounds.size.width<1 || source.bounds.size.height<1) return NO;
     if (self.source != source || !self.overlay) {
         [self removeOverlay]; [self.videoSampler reset];
         self.source=source;
@@ -584,16 +756,17 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
         self.imageView.userInteractionEnabled=NO;
         [vc.view addSubview:self.imageView];
         self.overlay.rootViewController=vc;
+        self.feedbackMarker=FeedbackMarker();
+        self.feedbackMarker.frame=CGRectMake(MAX(0,vc.view.bounds.size.width-36),MAX(0,vc.view.bounds.size.height-52),32,32);
+        self.feedbackMarker.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin|UIViewAutoresizingFlexibleTopMargin;
+        self.feedbackMarker.hidden=YES;
+        [vc.view addSubview:self.feedbackMarker];
         self.overlay.hidden=YES; // показываем только после первого успешного кадра
     }
     if (!CGRectEqualToRect(self.overlay.frame, source.frame)) self.overlay.frame=source.frame;
-    static const CGFloat widths[]={8.5,5.5,4.0,3.0}, heights[]={14.0,9.0,6.6,5.0};
-    NSUInteger cols=MIN(180,MAX(1,(NSUInteger)round(size.width/widths[config.detail])));
-    NSUInteger rows=MIN(210,MAX(1,(NSUInteger)round(size.height/heights[config.detail])));
-    NSData *sample=CaptureWindow(source,cols,rows);
-    if (!sample) { self.overlay.hidden=YES; return; }
-    if (config.video) sample=[self.videoSampler augment:sample window:source cols:cols rows:rows];
-    else [self.videoSampler reset];
+    return YES;
+}
+- (void)renderSample:(NSData *)sample cols:(NSUInteger)cols rows:(NSUInteger)rows config:(ZRSettings)config size:(CGSize)size live:(BOOL)live {
     self.busy=YES;
     NSUInteger generation=self.generation;
     __weak typeof(self) weakSelf=self;
@@ -605,12 +778,39 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
                 if (!strongSelf) return;
                 strongSelf.busy=NO;
                 if (generation!=strongSelf.generation || !strongSelf.overlay || !image || !CGSizeEqualToSize(strongSelf.source.bounds.size,size)) return;
+                if (live != (strongSelf.liveToken!=nil && strongSelf.liveStarted)) return;
                 strongSelf.imageView.image=image;
+                strongSelf.feedbackMarker.hidden=!live;
                 strongSelf.overlay.hidden=NO;
             });
         }
     });
 }
+- (void)tick:(CADisplayLink *)link {
+    if (self.menuWindow || self.probeToken) return;
+    UIWindow *source=[self activeSource];
+    if (!source || !source.windowScene) { if (self.overlay) [self removeOverlay]; [self attachGesture:nil]; [self.videoSampler reset]; return; }
+    [self attachGesture:source];
+    ZRSettings config=self.config;
+    if (!config.enabled) { if (self.overlay) [self removeOverlay]; return; }
+    if (self.liveToken) {
+        if (self.liveStarted && CACurrentMediaTime()-self.liveLastFrame>4.0) [self stopLive:@"ReplayKit: кадры перестали поступать. Возврат к UIKit."];
+        return;
+    }
+    if (self.busy || link.timestamp < self.nextFrame) return;
+    self.nextFrame=link.timestamp+1.0/config.fps-0.002;
+    CGSize size=source.bounds.size;
+    if (![self prepareOverlay:source]) return;
+    static const CGFloat widths[]={8.5,5.5,4.0,3.0}, heights[]={14.0,9.0,6.6,5.0};
+    NSUInteger cols=MIN(180,MAX(1,(NSUInteger)round(size.width/widths[config.detail])));
+    NSUInteger rows=MIN(210,MAX(1,(NSUInteger)round(size.height/heights[config.detail])));
+    NSData *sample=CaptureWindow(source,cols,rows);
+    if (!sample) { self.overlay.hidden=YES; return; }
+    if (config.video) sample=[self.videoSampler augment:sample window:source cols:cols rows:rows];
+    else [self.videoSampler reset];
+    [self renderSample:sample cols:cols rows:rows config:config size:size live:NO];
+}
+
 @end
 
 static ZRLiveASCIIController *Controller;
@@ -628,7 +828,7 @@ static void ScheduleStart(void) {
             NSNotificationCenter *center=NSNotificationCenter.defaultCenter;
             [center addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){ (void)note; ScheduleStart(); }];
             [center addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){ (void)note; [Controller stop]; }];
-            [center addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){ (void)note; [Controller cancelProbe]; }];
+            [center addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){ (void)note; [Controller cancelProbe]; [Controller stopLive:@"ReplayKit Live остановлен при уходе в фон."]; }];
             [center addObserverForName:UISceneDidActivateNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){ (void)note; ScheduleStart(); }];
             ScheduleStart();
         });
