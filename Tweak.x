@@ -161,6 +161,7 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
 @property(nonatomic,strong) AVPlayerItemVideoOutput *output;
 @property(nonatomic,strong) UIImage *frame;
 @property(nonatomic) BOOL active;
+@property(nonatomic,copy) NSString *status;
 @end
 @implementation ZRVideoEntry
 @end
@@ -168,6 +169,7 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
 @interface ZRVideoSampler : NSObject
 @property(nonatomic,strong) NSMutableDictionary<NSValue *, ZRVideoEntry *> *entries;
 @property(nonatomic,strong) CIContext *context;
+@property(nonatomic,copy) NSString *diagnostic;
 - (NSData *)augment:(NSData *)sample window:(UIWindow *)window cols:(NSUInteger)cols rows:(NSUInteger)rows;
 - (void)reset;
 @end
@@ -189,17 +191,20 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
     NSValue *key=[NSValue valueWithNonretainedObject:item];
     ZRVideoEntry *entry=self.entries[key];
     if (entry) return entry;
-    entry=[ZRVideoEntry new]; entry.item=item; entry.active=YES; self.entries[key]=entry;
+    entry=[ZRVideoEntry new]; entry.item=item; entry.active=YES; entry.status=@"проверка источника"; self.entries[key]=entry;
     AVAsset *asset=item.asset;
     __weak ZRVideoEntry *weakEntry=entry;
     // Fail closed for protected content or if the protection status cannot be established.
     [asset loadValuesAsynchronouslyForKeys:@[@"hasProtectedContent"] completionHandler:^{
         dispatch_async(dispatch_get_main_queue(), ^{
             ZRVideoEntry *e=weakEntry;
-            if (!e.active || [asset statusOfValueForKey:@"hasProtectedContent" error:NULL]!=AVKeyValueStatusLoaded || asset.hasProtectedContent) return;
+            if (!e.active) return;
+            if ([asset statusOfValueForKey:@"hasProtectedContent" error:NULL]!=AVKeyValueStatusLoaded) { e.status=@"статус защиты неизвестен"; return; }
+            if (asset.hasProtectedContent) { e.status=@"защищённое видео"; return; }
             e.output=[[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:@{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA)}];
             e.output.suppressesPlayerRendering=NO;
             [e.item addOutput:e.output];
+            e.status=@"ожидание кадра";
         });
     }];
     return entry;
@@ -207,7 +212,8 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
 - (UIImage *)frameForEntry:(ZRVideoEntry *)entry cols:(NSUInteger)cols rows:(NSUInteger)rows {
     if (!entry.output) return nil;
     CMTime t=[entry.output itemTimeForHostTime:CACurrentMediaTime()];
-    if (CMTIME_IS_VALID(t) && [entry.output hasNewPixelBufferForItemTime:t]) {
+    if (!CMTIME_IS_NUMERIC(t)) t=entry.item.currentTime;
+    if (CMTIME_IS_NUMERIC(t) && ([entry.output hasNewPixelBufferForItemTime:t] || !entry.frame)) {
         CVPixelBufferRef pb=[entry.output copyPixelBufferForItemTime:t itemTimeForDisplay:NULL];
         if (pb) {
             CIImage *ci=[CIImage imageWithCVPixelBuffer:pb]; CGRect extent=ci.extent;
@@ -215,7 +221,7 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
                 CGFloat scale=MIN(1.0,MAX((CGFloat)cols/extent.size.width,(CGFloat)rows/extent.size.height));
                 ci=[ci imageByApplyingTransform:CGAffineTransformMakeScale(scale,scale)];
                 CGImageRef cg=[self.context createCGImage:ci fromRect:CGRectIntegral(ci.extent)];
-                if (cg) { entry.frame=[UIImage imageWithCGImage:cg]; CGImageRelease(cg); }
+                if (cg) { entry.frame=[UIImage imageWithCGImage:cg]; entry.status=@"кадры доступны"; CGImageRelease(cg); }
             }
             CVPixelBufferRelease(pb);
         }
@@ -227,7 +233,8 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
     NSMutableArray<CALayer *> *stack=[NSMutableArray arrayWithObject:window.layer];
     NSMutableSet<NSValue *> *seen=[NSMutableSet new]; NSMutableData *merged=nil;
     CGFloat sx=cols/window.bounds.size.width, sy=rows/window.bounds.size.height;
-    NSUInteger visited=0, players=0;
+    NSUInteger visited=0, players=0, composited=0, available=0;
+    NSMutableOrderedSet<NSString *> *states=[NSMutableOrderedSet orderedSet];
     while (stack.count && visited++<12000 && players<8) {
         CALayer *layer=stack.lastObject; [stack removeLastObject];
         if (layer.hidden || layer.opacity<0.01) continue;
@@ -244,6 +251,9 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
         players++;
         NSValue *key=[NSValue valueWithNonretainedObject:item]; [seen addObject:key];
         ZRVideoEntry *e=[self entryForItem:item];
+        UIImage *im=[self frameForEntry:e cols:cols rows:rows];
+        if (im) available++;
+        if (e.status) [states addObject:e.status];
         // If the original capture already contains video, retain that capture.
         CGRect area=CGRectIntersection(CGRectMake(clip.origin.x*sx,clip.origin.y*sy,clip.size.width*sx,clip.size.height*sy),CGRectMake(0,0,cols,rows));
         if (CGRectIsNull(area)||CGRectIsEmpty(area)) continue;
@@ -252,18 +262,19 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
         if (x1<=x0 || y1<=y0) continue;
         const uint8_t *base=sample.bytes; NSUInteger dark=0,total=0;
         for (NSUInteger y=y0;y<y1;y++) for (NSUInteger x=x0;x<x1;x++) { const uint8_t *p=base+(y*cols+x)*4; total++; if (MAX(p[0],MAX(p[1],p[2]))<=20) dark++; }
-        if (!total || dark*100<total*75) continue;
-        UIImage *im=[self frameForEntry:e cols:cols rows:rows]; if (!im) continue;
+        if (!total || dark*100<total*50 || !im) continue;
         CGRect dest=CGRectMake(r.origin.x*sx,r.origin.y*sy,r.size.width*sx,r.size.height*sy);
         UIGraphicsImageRenderer *rr=[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(cols,rows) format:RasterFormat()];
         UIImage *scaled=[rr imageWithActions:^(UIGraphicsImageRendererContext *ctx) { [UIColor.blackColor setFill]; UIRectFill(CGRectMake(0,0,cols,rows)); CGContextClipToRect(ctx.CGContext,area); [im drawInRect:dest]; }];
         NSMutableData *pixels=[NSMutableData dataWithLength:cols*rows*4];
         if (!ReadRGBA(scaled.CGImage,pixels.mutableBytes,cols,rows)) continue;
         if (!merged) merged=[sample mutableCopy];
+        composited++;
         uint8_t *d=merged.mutableBytes; const uint8_t *v=pixels.bytes;
         for (NSUInteger y=y0;y<y1;y++) for (NSUInteger x=x0;x<x1;x++) { NSUInteger i=(y*cols+x)*4; if (MAX(base[i],MAX(base[i+1],base[i+2]))<=20) memcpy(d+i,v+i,4); }
     }
     for (NSValue *key in [self.entries.allKeys copy]) if (![seen containsObject:key]) { [self discard:self.entries[key]]; [self.entries removeObjectForKey:key]; }
+    self.diagnostic=players ? [NSString stringWithFormat:@"Плееры AVPlayerLayer: %lu\nС кадрами: %lu\nДобавлено в ASCII: %lu\n%@",(unsigned long)players,(unsigned long)available,(unsigned long)composited,[states.array componentsJoinedByString:@", "]] : @"AVPlayerLayer не обнаружен в видимой области. Возможно, используется другой видеорендерер.";
     return merged?:sample;
 }
 @end
@@ -271,6 +282,7 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
 // Settings are shown in a separate normal UIKit window, not in the ASCII capture.
 @interface ZRSettingsView : UIViewController
 @property(nonatomic) ZRSettings config;
+@property(nonatomic,copy) NSString *videoDiagnostic;
 @property(nonatomic,copy) void (^changed)(ZRSettings);
 @property(nonatomic,copy) void (^closed)(void);
 @property(nonatomic,strong) UIStackView *stack;
@@ -312,6 +324,9 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
     [self.stack addArrangedSubview:self.contrastLabel]; [self.stack addArrangedSubview:self.contrastSlider]; [self.contrastSlider addTarget:self action:@selector(update:) forControlEvents:UIControlEventValueChanged];
     [self addSwitch:@"Инверсия" control:self.inverseSwitch]; [self addSwitch:@"Видео (экспериментально)" control:self.videoSwitch];
     UILabel *note=[self label:@"Три пальца открывают это меню. Видео: только доступные незашифрованные кадры AVPlayer. 60 FPS — целевое значение."]; note.textColor=UIColor.secondaryLabelColor; note.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote]; [self.stack addArrangedSubview:note];
+    UILabel *diag=[self label:[NSString stringWithFormat:@"Диагностика видео (до открытия меню):\n%@",self.videoDiagnostic?:@"Нет данных. Включите обработку видео и откройте ролик."]];
+    diag.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    [self.stack addArrangedSubview:diag];
     UIButton *reset=[UIButton buttonWithType:UIButtonTypeSystem]; [reset setTitle:@"Сбросить настройки" forState:UIControlStateNormal]; [reset addTarget:self action:@selector(reset:) forControlEvents:UIControlEventTouchUpInside]; [self.stack addArrangedSubview:reset]; [self syncControls];
 }
 - (void)syncControls {
@@ -402,7 +417,7 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
     UIWindow *window=self.gestureWindow; if (!window.windowScene) return;
     [self removeOverlay]; [self.videoSampler reset];
     UIWindow *menu=[[UIWindow alloc] initWithWindowScene:window.windowScene]; menu.frame=window.frame; menu.windowLevel=window.windowLevel+2;
-    ZRSettingsView *vc=[ZRSettingsView new]; vc.config=self.config;
+    ZRSettingsView *vc=[ZRSettingsView new]; vc.config=self.config; vc.videoDiagnostic=self.config.video?self.videoSampler.diagnostic:@"Обработка видео выключена";
     __weak typeof(self) weakSelf=self;
     vc.changed=^(ZRSettings c) { ZRLiveASCIIController *owner=weakSelf; if (!owner) return; owner.config=c; SaveSettings(c); owner.displayLink.preferredFramesPerSecond=c.enabled?c.fps:10; };
     vc.closed=^{ [weakSelf closeSettings]; };
@@ -460,6 +475,7 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
     NSData *sample=CaptureWindow(source,cols,rows);
     if (!sample) { self.overlay.hidden=YES; return; }
     if (config.video) sample=[self.videoSampler augment:sample window:source cols:cols rows:rows];
+    else [self.videoSampler reset];
     self.busy=YES;
     NSUInteger generation=self.generation;
     __weak typeof(self) weakSelf=self;
