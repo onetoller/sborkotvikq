@@ -6,7 +6,7 @@ include $(THEOS)/makefiles/common.mk
 LIBRARY_NAME = ASCIIOverlay
 ASCIIOverlay_FILES = Tweak.x
 ASCIIOverlay_CFLAGS = -fobjc-arc
-ASCIIOverlay_FRAMEWORKS = UIKit Foundation QuartzCore
+ASCIIOverlay_FRAMEWORKS = UIKit Foundation QuartzCore CoreGraphics
 ASCIIOverlay_LINKAGE_TYPE = dynamic
 
 include $(THEOS_MAKE_PATH)/library.mk
