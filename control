@@ -1,0 +1,8 @@
+Package: com.zrazefine.asciioverlay
+Name: ASCIIOverlay
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: Non-interactive ASCII overlay for UIKit applications.
+Maintainer: ASCIIOverlay
+Author: ASCIIOverlay
+Section: Development

@@ -1,0 +1,56 @@
+name: Build ASCIIOverlay
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+
+      - name: Install build tools and Theos
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install make ldid
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+          mkdir -p "$HOME/theos/sdks"
+          ln -sfn "$SDK_PATH" "$HOME/theos/sdks/iPhoneOS${SDK_VERSION}.sdk"
+          xcodebuild -version
+          echo "iOS SDK: $SDK_VERSION"
+
+      - name: Compile ARM64 dylib
+        shell: bash
+        run: |
+          set -euo pipefail
+          make FINALPACKAGE=1 DEBUG=0
+          LIB="$(find .theos/obj -type f -name ASCIIOverlay.dylib -print | head -n 1)"
+          test -n "$LIB"
+          mkdir -p dist
+          cp "$LIB" dist/ASCIIOverlay.dylib
+          file dist/ASCIIOverlay.dylib
+          xcrun lipo -verify_arch arm64 dist/ASCIIOverlay.dylib
+          xcrun otool -hv dist/ASCIIOverlay.dylib
+          xcrun otool -L dist/ASCIIOverlay.dylib | tee dist/dependencies.txt
+          if grep -Ei 'substrate|ellekit|libhooker' dist/dependencies.txt; then
+            echo 'Unexpected hooking framework dependency' >&2
+            exit 1
+          fi
+          rm dist/dependencies.txt
+
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: ASCIIOverlay-arm64
+          path: dist/ASCIIOverlay.dylib
+          if-no-files-found: error
