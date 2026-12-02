@@ -3,13 +3,41 @@
 #import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <math.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreImage/CoreImage.h>
+#import <CoreVideo/CoreVideo.h>
 #import <stdint.h>
 #import <string.h>
 
-// Настройки живого фильтра. Уменьшение CellWidthPoints увеличивает детализацию.
-static const CGFloat CellWidthPoints = 5.5;
-static const CGFloat CellHeightPoints = 9.0;
-static const NSInteger TargetFPS = 20;
+// Настройки живого фильтра, сохраняемые отдельно для каждого приложения.
+typedef struct {
+    BOOL enabled, colored, inverted, video;
+    NSInteger detail, fps;
+    CGFloat brightness, contrast;
+} ZRSettings;
+static ZRSettings Defaults(void) { return (ZRSettings){YES,YES,NO,YES,1,20,1.0,1.0}; }
+static NSString *const PrefKey = @"com.zrazefine.ascii.settings.v3";
+static ZRSettings LoadSettings(void) {
+    ZRSettings c=Defaults();
+    NSDictionary *d=[NSUserDefaults.standardUserDefaults dictionaryForKey:PrefKey];
+    if (!d) return c;
+    c.enabled=[d[@"enabled"] boolValue]; c.colored=[d[@"colored"] boolValue];
+    c.inverted=[d[@"inverted"] boolValue]; c.video=[d[@"video"] boolValue];
+    c.detail=MAX(0,MIN(3,[d[@"detail"] integerValue]));
+    NSInteger f=[d[@"fps"] integerValue]; c.fps=(f==10||f==20||f==30||f==60)?f:20;
+    c.brightness=MAX(0.5,MIN(1.5,[d[@"brightness"] doubleValue]));
+    c.contrast=MAX(0.5,MIN(2.0,[d[@"contrast"] doubleValue]));
+    return c;
+}
+static void SaveSettings(ZRSettings c) {
+    [NSUserDefaults.standardUserDefaults setObject:@{@"enabled":@(c.enabled),@"colored":@(c.colored),@"inverted":@(c.inverted),@"video":@(c.video),@"detail":@(c.detail),@"fps":@(c.fps),@"brightness":@(c.brightness),@"contrast":@(c.contrast)} forKey:PrefKey];
+}
+static unsigned Adjust(unsigned v, ZRSettings c) {
+    double n=((double)v-127.5)*c.contrast+127.5;
+    n*=c.brightness;
+    unsigned result=(unsigned)lrint(MAX(0.0,MIN(255.0,n)));
+    return c.inverted?255-result:result;
+}
 static const NSUInteger GlyphWidth = 12;
 static const NSUInteger GlyphHeight = 20;
 static const char Ramp[] = " .:-=+*#%@";
@@ -86,7 +114,7 @@ static NSData *CaptureWindow(UIWindow *window, NSUInteger cols, NSUInteger rows)
 
 // Создаём цветной растр ASCII. Цвет каждого символа берётся из исходного кадра.
 // Фон полностью чёрный; символ подбирается по яркости пикселя.
-static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows) {
+static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZRSettings config) {
     if (sample.length != cols*rows*4 || !GlyphsReady) return nil;
     const uint8_t *src = sample.bytes;
     const NSUInteger width = cols*GlyphWidth, height = rows*GlyphHeight;
@@ -95,19 +123,21 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows) {
     for (NSUInteger y=0;y<rows;y++) {
         for (NSUInteger x=0;x<cols;x++) {
             const uint8_t *p = src + (y*cols+x)*4;
-            const unsigned peak = MAX(p[0],MAX(p[1],p[2]));
-            const unsigned luma = (54*p[0]+183*p[1]+19*p[2]) >> 8;
+            unsigned r=Adjust(p[0],config), g=Adjust(p[1],config), b=Adjust(p[2],config);
+            const unsigned peak = MAX(r,MAX(g,b));
+            const unsigned luma = (54*r+183*g+19*b) >> 8;
+            if (!config.colored) r=g=b=luma;
             // Смешение яркости с максимумом каналов помогает сохранить насыщенные цвета.
-            const unsigned tone = (3*luma+2*peak)/5;
+            const unsigned tone = config.colored?(3*luma+2*peak)/5:luma;
             NSUInteger index = (tone*(sizeof(Ramp)-2)+127)/255;
             const uint8_t *mask = Glyphs[index];
             for (NSUInteger gy=0;gy<GlyphHeight;gy++) {
                 uint8_t *d = dst+((y*GlyphHeight+gy)*width+x*GlyphWidth)*4;
                 for (NSUInteger gx=0;gx<GlyphWidth;gx++,d+=4) {
                     unsigned a = mask[gy*GlyphWidth+gx];
-                    d[0]=(uint8_t)((p[0]*a+127)/255);
-                    d[1]=(uint8_t)((p[1]*a+127)/255);
-                    d[2]=(uint8_t)((p[2]*a+127)/255);
+                    d[0]=(uint8_t)((r*a+127)/255);
+                    d[1]=(uint8_t)((g*a+127)/255);
+                    d[2]=(uint8_t)((b*a+127)/255);
                     d[3]=255;
                 }
             }
@@ -125,6 +155,180 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows) {
     return result;
 }
 
+// Only public, unprotected AVPlayerItem video outputs. No screen-wide capture.
+@interface ZRVideoEntry : NSObject
+@property(nonatomic,strong) AVPlayerItem *item;
+@property(nonatomic,strong) AVPlayerItemVideoOutput *output;
+@property(nonatomic,strong) UIImage *frame;
+@property(nonatomic) BOOL active;
+@end
+@implementation ZRVideoEntry
+@end
+
+@interface ZRVideoSampler : NSObject
+@property(nonatomic,strong) NSMutableDictionary<NSValue *, ZRVideoEntry *> *entries;
+@property(nonatomic,strong) CIContext *context;
+- (NSData *)augment:(NSData *)sample window:(UIWindow *)window cols:(NSUInteger)cols rows:(NSUInteger)rows;
+- (void)reset;
+@end
+@implementation ZRVideoSampler
+- (instancetype)init {
+    if ((self=[super init])) { _entries=[NSMutableDictionary new]; _context=[CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}]; }
+    return self;
+}
+- (void)discard:(ZRVideoEntry *)entry {
+    entry.active=NO;
+    if (entry.output) [entry.item removeOutput:entry.output];
+    entry.output=nil; entry.frame=nil;
+}
+- (void)reset {
+    for (ZRVideoEntry *entry in self.entries.allValues) [self discard:entry];
+    [self.entries removeAllObjects];
+}
+- (ZRVideoEntry *)entryForItem:(AVPlayerItem *)item {
+    NSValue *key=[NSValue valueWithNonretainedObject:item];
+    ZRVideoEntry *entry=self.entries[key];
+    if (entry) return entry;
+    entry=[ZRVideoEntry new]; entry.item=item; entry.active=YES; self.entries[key]=entry;
+    AVAsset *asset=item.asset;
+    __weak ZRVideoEntry *weakEntry=entry;
+    // Fail closed for protected content or if the protection status cannot be established.
+    [asset loadValuesAsynchronouslyForKeys:@[@"hasProtectedContent"] completionHandler:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ZRVideoEntry *e=weakEntry;
+            if (!e.active || [asset statusOfValueForKey:@"hasProtectedContent" error:NULL]!=AVKeyValueStatusLoaded || asset.hasProtectedContent) return;
+            e.output=[[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:@{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA)}];
+            e.output.suppressesPlayerRendering=NO;
+            [e.item addOutput:e.output];
+        });
+    }];
+    return entry;
+}
+- (UIImage *)frameForEntry:(ZRVideoEntry *)entry cols:(NSUInteger)cols rows:(NSUInteger)rows {
+    if (!entry.output) return nil;
+    CMTime t=[entry.output itemTimeForHostTime:CACurrentMediaTime()];
+    if (CMTIME_IS_VALID(t) && [entry.output hasNewPixelBufferForItemTime:t]) {
+        CVPixelBufferRef pb=[entry.output copyPixelBufferForItemTime:t itemTimeForDisplay:NULL];
+        if (pb) {
+            CIImage *ci=[CIImage imageWithCVPixelBuffer:pb]; CGRect extent=ci.extent;
+            if (extent.size.width>0 && extent.size.height>0) {
+                CGFloat scale=MIN(1.0,MAX((CGFloat)cols/extent.size.width,(CGFloat)rows/extent.size.height));
+                ci=[ci imageByApplyingTransform:CGAffineTransformMakeScale(scale,scale)];
+                CGImageRef cg=[self.context createCGImage:ci fromRect:CGRectIntegral(ci.extent)];
+                if (cg) { entry.frame=[UIImage imageWithCGImage:cg]; CGImageRelease(cg); }
+            }
+            CVPixelBufferRelease(pb);
+        }
+    }
+    return entry.frame;
+}
+- (NSData *)augment:(NSData *)sample window:(UIWindow *)window cols:(NSUInteger)cols rows:(NSUInteger)rows {
+    if (!sample || !window) return sample;
+    NSMutableArray<CALayer *> *stack=[NSMutableArray arrayWithObject:window.layer];
+    NSMutableSet<NSValue *> *seen=[NSMutableSet new]; NSMutableData *merged=nil;
+    CGFloat sx=cols/window.bounds.size.width, sy=rows/window.bounds.size.height;
+    NSUInteger visited=0, players=0;
+    while (stack.count && visited++<12000 && players<8) {
+        CALayer *layer=stack.lastObject; [stack removeLastObject];
+        if (layer.hidden || layer.opacity<0.01) continue;
+        if (layer.sublayers.count) [stack addObjectsFromArray:layer.sublayers];
+        if (![layer isKindOfClass:AVPlayerLayer.class]) continue;
+        AVPlayerLayer *pl=(AVPlayerLayer *)layer; AVPlayerItem *item=pl.player.currentItem;
+        if (!item || CGRectIsEmpty(pl.videoRect)) continue;
+        CGRect r=[pl convertRect:pl.videoRect toLayer:window.layer];
+        CGRect clip=CGRectIntersection(r,window.bounds);
+        for (CALayer *ancestor=pl; ancestor && ancestor!=window.layer; ancestor=ancestor.superlayer) {
+            if (ancestor.masksToBounds || ancestor==pl) clip=CGRectIntersection(clip,[ancestor convertRect:ancestor.bounds toLayer:window.layer]);
+        }
+        if (CGRectIsNull(clip)||CGRectIsEmpty(clip)) continue;
+        players++;
+        NSValue *key=[NSValue valueWithNonretainedObject:item]; [seen addObject:key];
+        ZRVideoEntry *e=[self entryForItem:item];
+        // If the original capture already contains video, retain that capture.
+        CGRect area=CGRectIntersection(CGRectMake(clip.origin.x*sx,clip.origin.y*sy,clip.size.width*sx,clip.size.height*sy),CGRectMake(0,0,cols,rows));
+        if (CGRectIsNull(area)||CGRectIsEmpty(area)) continue;
+        NSUInteger x0=(NSUInteger)MAX(0,floor(CGRectGetMinX(area))), y0=(NSUInteger)MAX(0,floor(CGRectGetMinY(area)));
+        NSUInteger x1=(NSUInteger)MIN(cols,ceil(CGRectGetMaxX(area))), y1=(NSUInteger)MIN(rows,ceil(CGRectGetMaxY(area)));
+        if (x1<=x0 || y1<=y0) continue;
+        const uint8_t *base=sample.bytes; NSUInteger dark=0,total=0;
+        for (NSUInteger y=y0;y<y1;y++) for (NSUInteger x=x0;x<x1;x++) { const uint8_t *p=base+(y*cols+x)*4; total++; if (MAX(p[0],MAX(p[1],p[2]))<=20) dark++; }
+        if (!total || dark*100<total*75) continue;
+        UIImage *im=[self frameForEntry:e cols:cols rows:rows]; if (!im) continue;
+        CGRect dest=CGRectMake(r.origin.x*sx,r.origin.y*sy,r.size.width*sx,r.size.height*sy);
+        UIGraphicsImageRenderer *rr=[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(cols,rows) format:RasterFormat()];
+        UIImage *scaled=[rr imageWithActions:^(UIGraphicsImageRendererContext *ctx) { [UIColor.blackColor setFill]; UIRectFill(CGRectMake(0,0,cols,rows)); CGContextClipToRect(ctx.CGContext,area); [im drawInRect:dest]; }];
+        NSMutableData *pixels=[NSMutableData dataWithLength:cols*rows*4];
+        if (!ReadRGBA(scaled.CGImage,pixels.mutableBytes,cols,rows)) continue;
+        if (!merged) merged=[sample mutableCopy];
+        uint8_t *d=merged.mutableBytes; const uint8_t *v=pixels.bytes;
+        for (NSUInteger y=y0;y<y1;y++) for (NSUInteger x=x0;x<x1;x++) { NSUInteger i=(y*cols+x)*4; if (MAX(base[i],MAX(base[i+1],base[i+2]))<=20) memcpy(d+i,v+i,4); }
+    }
+    for (NSValue *key in [self.entries.allKeys copy]) if (![seen containsObject:key]) { [self discard:self.entries[key]]; [self.entries removeObjectForKey:key]; }
+    return merged?:sample;
+}
+@end
+
+// Settings are shown in a separate normal UIKit window, not in the ASCII capture.
+@interface ZRSettingsView : UIViewController
+@property(nonatomic) ZRSettings config;
+@property(nonatomic,copy) void (^changed)(ZRSettings);
+@property(nonatomic,copy) void (^closed)(void);
+@property(nonatomic,strong) UIStackView *stack;
+@property(nonatomic,strong) UISwitch *enabledSwitch,*colorSwitch,*inverseSwitch,*videoSwitch;
+@property(nonatomic,strong) UISegmentedControl *detailControl,*fpsControl;
+@property(nonatomic,strong) UISlider *brightnessSlider,*contrastSlider;
+@property(nonatomic,strong) UILabel *brightnessLabel,*contrastLabel;
+@end
+@implementation ZRSettingsView
+- (UILabel *)label:(NSString *)text {
+    UILabel *label=[UILabel new]; label.text=text; label.textColor=UIColor.labelColor; label.font=[UIFont preferredFontForTextStyle:UIFontTextStyleBody]; label.numberOfLines=0; return label;
+}
+- (void)addSwitch:(NSString *)name control:(UISwitch *)control {
+    UIStackView *row=[[UIStackView alloc] initWithArrangedSubviews:@[[self label:name],control]];
+    row.axis=UILayoutConstraintAxisHorizontal; row.alignment=UIStackViewAlignmentCenter; row.spacing=12;
+    [control setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [control addTarget:self action:@selector(update:) forControlEvents:UIControlEventValueChanged]; [self.stack addArrangedSubview:row];
+}
+- (void)addSegment:(NSString *)name control:(UISegmentedControl *)control {
+    [self.stack addArrangedSubview:[self label:name]]; [self.stack addArrangedSubview:control];
+    [control addTarget:self action:@selector(update:) forControlEvents:UIControlEventValueChanged];
+}
+- (void)viewDidLoad {
+    [super viewDidLoad]; self.view.backgroundColor=UIColor.systemBackgroundColor; self.overrideUserInterfaceStyle=UIUserInterfaceStyleDark;
+    UIScrollView *scroll=[UIScrollView new]; scroll.translatesAutoresizingMaskIntoConstraints=NO; [self.view addSubview:scroll];
+    self.stack=[UIStackView new]; self.stack.axis=UILayoutConstraintAxisVertical; self.stack.spacing=15; self.stack.translatesAutoresizingMaskIntoConstraints=NO; [scroll addSubview:self.stack];
+    UILayoutGuide *safe=self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[[scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],[scroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],[scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],[scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],[self.stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:20],[self.stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-24],[self.stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:22],[self.stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-22],[self.stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-44]]];
+    UILabel *title=[self label:@"ASCIIOverlay"]; title.font=[UIFont monospacedSystemFontOfSize:25 weight:UIFontWeightBold];
+    UIButton *done=[UIButton buttonWithType:UIButtonTypeSystem]; [done setTitle:@"Готово" forState:UIControlStateNormal]; [done addTarget:self action:@selector(done:) forControlEvents:UIControlEventTouchUpInside];
+    UIStackView *header=[[UIStackView alloc] initWithArrangedSubviews:@[title,done]]; header.axis=UILayoutConstraintAxisHorizontal; header.alignment=UIStackViewAlignmentCenter; header.spacing=12; [self.stack addArrangedSubview:header];
+    self.enabledSwitch=[UISwitch new]; self.colorSwitch=[UISwitch new]; self.inverseSwitch=[UISwitch new]; self.videoSwitch=[UISwitch new];
+    [self addSwitch:@"ASCII-фильтр" control:self.enabledSwitch]; [self addSwitch:@"Цветной режим" control:self.colorSwitch];
+    self.detailControl=[[UISegmentedControl alloc] initWithItems:@[@"Низкая",@"Средняя",@"Высокая",@"Ультра"]]; [self addSegment:@"Детализация" control:self.detailControl];
+    self.fpsControl=[[UISegmentedControl alloc] initWithItems:@[@"10",@"20",@"30",@"60"]]; [self addSegment:@"Целевой FPS" control:self.fpsControl];
+    self.brightnessLabel=[self label:@""]; self.brightnessSlider=[UISlider new]; self.brightnessSlider.minimumValue=0.5; self.brightnessSlider.maximumValue=1.5;
+    [self.stack addArrangedSubview:self.brightnessLabel]; [self.stack addArrangedSubview:self.brightnessSlider]; [self.brightnessSlider addTarget:self action:@selector(update:) forControlEvents:UIControlEventValueChanged];
+    self.contrastLabel=[self label:@""]; self.contrastSlider=[UISlider new]; self.contrastSlider.minimumValue=0.5; self.contrastSlider.maximumValue=2;
+    [self.stack addArrangedSubview:self.contrastLabel]; [self.stack addArrangedSubview:self.contrastSlider]; [self.contrastSlider addTarget:self action:@selector(update:) forControlEvents:UIControlEventValueChanged];
+    [self addSwitch:@"Инверсия" control:self.inverseSwitch]; [self addSwitch:@"Видео (экспериментально)" control:self.videoSwitch];
+    UILabel *note=[self label:@"Три пальца открывают это меню. Видео: только доступные незашифрованные кадры AVPlayer. 60 FPS — целевое значение."]; note.textColor=UIColor.secondaryLabelColor; note.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote]; [self.stack addArrangedSubview:note];
+    UIButton *reset=[UIButton buttonWithType:UIButtonTypeSystem]; [reset setTitle:@"Сбросить настройки" forState:UIControlStateNormal]; [reset addTarget:self action:@selector(reset:) forControlEvents:UIControlEventTouchUpInside]; [self.stack addArrangedSubview:reset]; [self syncControls];
+}
+- (void)syncControls {
+    ZRSettings c=self.config; self.enabledSwitch.on=c.enabled; self.colorSwitch.on=c.colored; self.inverseSwitch.on=c.inverted; self.videoSwitch.on=c.video;
+    self.detailControl.selectedSegmentIndex=c.detail; self.fpsControl.selectedSegmentIndex=c.fps==10?0:c.fps==30?2:c.fps==60?3:1;
+    self.brightnessSlider.value=c.brightness; self.contrastSlider.value=c.contrast; [self updateLabels];
+}
+- (void)updateLabels { self.brightnessLabel.text=[NSString stringWithFormat:@"Яркость — %.0f%%",self.config.brightness*100]; self.contrastLabel.text=[NSString stringWithFormat:@"Контрастность — %.0f%%",self.config.contrast*100]; }
+- (void)update:(id)sender {
+    (void)sender; static const NSInteger fps[]={10,20,30,60}; ZRSettings c=self.config;
+    c.enabled=self.enabledSwitch.on; c.colored=self.colorSwitch.on; c.inverted=self.inverseSwitch.on; c.video=self.videoSwitch.on; c.detail=MAX(0,MIN(3,self.detailControl.selectedSegmentIndex)); c.fps=fps[MAX(0,MIN(3,self.fpsControl.selectedSegmentIndex))]; c.brightness=self.brightnessSlider.value; c.contrast=self.contrastSlider.value;
+    self.config=c; [self updateLabels]; if (self.changed) self.changed(c);
+}
+- (void)reset:(id)sender { (void)sender; self.config=Defaults(); [self syncControls]; if (self.changed) self.changed(self.config); }
+- (void)done:(id)sender { (void)sender; if (self.closed) self.closed(); }
+@end
+
 // Отдельное неклавишное окно исключает повторный захват своего ASCII-слоя.
 @interface ZRLiveASCIIWindow : UIWindow
 @end
@@ -134,7 +338,7 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows) {
 }
 @end
 
-@interface ZRLiveASCIIController : NSObject
+@interface ZRLiveASCIIController : NSObject <UIGestureRecognizerDelegate>
 @property(nonatomic,strong) CADisplayLink *displayLink;
 @property(nonatomic,strong) ZRLiveASCIIWindow *overlay;
 @property(nonatomic,strong) UIImageView *imageView;
@@ -143,6 +347,11 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows) {
 @property(nonatomic) BOOL busy;
 @property(nonatomic) NSUInteger generation;
 @property(nonatomic,strong) dispatch_queue_t renderQueue;
+@property(nonatomic) ZRSettings config;
+@property(nonatomic,strong) ZRVideoSampler *videoSampler;
+@property(nonatomic,strong) UIWindow *menuWindow;
+@property(nonatomic,weak) UIWindow *gestureWindow;
+@property(nonatomic,strong) UITapGestureRecognizer *gesture;
 - (void)start;
 - (void)stop;
 - (void)tick:(CADisplayLink *)link;
@@ -151,7 +360,7 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows) {
 @implementation ZRLiveASCIIController
 - (instancetype)init {
     self = [super init];
-    if (self) _renderQueue = dispatch_queue_create("com.zrazefine.ascii.render", DISPATCH_QUEUE_SERIAL);
+    if (self) { _renderQueue = dispatch_queue_create("com.zrazefine.ascii.render", DISPATCH_QUEUE_SERIAL); _config=LoadSettings(); _videoSampler=[ZRVideoSampler new]; }
     return self;
 }
 - (UIWindow *)activeSource {
@@ -160,7 +369,7 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows) {
     for (UIScene *scene in app.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
         for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-            if (![w isKindOfClass:ZRLiveASCIIWindow.class] && w.isKeyWindow && !w.hidden && w.alpha>0 && w.rootViewController) return w;
+            if (w!=self.menuWindow && ![w isKindOfClass:ZRLiveASCIIWindow.class] && w.isKeyWindow && !w.hidden && w.alpha>0 && w.rootViewController) return w;
         }
     }
     return nil;
@@ -172,28 +381,60 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows) {
     self.imageView = nil;
     self.source = nil;
 }
+- (void)attachGesture:(UIWindow *)window {
+    if (self.gestureWindow==window && self.gesture) return;
+    if (self.gesture) [self.gestureWindow removeGestureRecognizer:self.gesture];
+    self.gestureWindow=window; self.gesture=nil;
+    if (!window) return;
+    UITapGestureRecognizer *tap=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(openSettings:)];
+    tap.numberOfTouchesRequired=3; tap.numberOfTapsRequired=1; tap.cancelsTouchesInView=NO; tap.delaysTouchesBegan=NO; tap.delaysTouchesEnded=NO; tap.delegate=self;
+    [window addGestureRecognizer:tap]; self.gesture=tap;
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer { (void)gestureRecognizer; (void)otherGestureRecognizer; return YES; }
+- (void)closeSettings {
+    if (!self.menuWindow) return;
+    UIWindow *original=self.gestureWindow; self.menuWindow.hidden=YES; self.menuWindow=nil;
+    if (original && !original.hidden) [original makeKeyWindow];
+    self.nextFrame=0;
+}
+- (void)openSettings:(UITapGestureRecognizer *)tap {
+    if (tap.state!=UIGestureRecognizerStateRecognized || self.menuWindow) return;
+    UIWindow *window=self.gestureWindow; if (!window.windowScene) return;
+    [self removeOverlay]; [self.videoSampler reset];
+    UIWindow *menu=[[UIWindow alloc] initWithWindowScene:window.windowScene]; menu.frame=window.frame; menu.windowLevel=window.windowLevel+2;
+    ZRSettingsView *vc=[ZRSettingsView new]; vc.config=self.config;
+    __weak typeof(self) weakSelf=self;
+    vc.changed=^(ZRSettings c) { ZRLiveASCIIController *owner=weakSelf; if (!owner) return; owner.config=c; SaveSettings(c); owner.displayLink.preferredFramesPerSecond=c.enabled?c.fps:10; };
+    vc.closed=^{ [weakSelf closeSettings]; };
+    menu.rootViewController=vc; self.menuWindow=menu; [menu makeKeyAndVisible];
+}
 - (void)start {
     if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive || self.displayLink) return;
     if (!PrepareGlyphs()) return;
     self.nextFrame=0;
     self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
-    self.displayLink.preferredFramesPerSecond=TargetFPS;
+    self.displayLink.preferredFramesPerSecond=self.config.enabled?self.config.fps:10;
     [self.displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
 - (void)stop {
     [self.displayLink invalidate];
     self.displayLink=nil;
+    [self closeSettings]; [self attachGesture:nil]; [self.videoSampler reset];
     [self removeOverlay];
 }
 - (void)tick:(CADisplayLink *)link {
-    if (self.busy || link.timestamp < self.nextFrame) return;
-    self.nextFrame=link.timestamp+1.0/TargetFPS-0.002;
+    if (self.menuWindow) return;
     UIWindow *source=[self activeSource];
-    if (!source || !source.windowScene) { if (self.overlay) [self removeOverlay]; return; }
+    if (!source || !source.windowScene) { if (self.overlay) [self removeOverlay]; [self attachGesture:nil]; [self.videoSampler reset]; return; }
+    [self attachGesture:source];
+    ZRSettings config=self.config;
+    if (!config.enabled) { if (self.overlay) [self removeOverlay]; return; }
+    if (self.busy || link.timestamp < self.nextFrame) return;
+    self.nextFrame=link.timestamp+1.0/config.fps-0.002;
     CGSize size=source.bounds.size;
     if (size.width<1 || size.height<1) return;
     if (self.source != source || !self.overlay) {
-        [self removeOverlay];
+        [self removeOverlay]; [self.videoSampler reset];
         self.source=source;
         self.overlay=[[ZRLiveASCIIWindow alloc] initWithWindowScene:source.windowScene];
         self.overlay.frame=source.frame;
@@ -213,16 +454,18 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows) {
         self.overlay.hidden=YES; // показываем только после первого успешного кадра
     }
     if (!CGRectEqualToRect(self.overlay.frame, source.frame)) self.overlay.frame=source.frame;
-    NSUInteger cols=MIN(160,MAX(1,(NSUInteger)round(size.width/CellWidthPoints)));
-    NSUInteger rows=MIN(160,MAX(1,(NSUInteger)round(size.height/CellHeightPoints)));
+    static const CGFloat widths[]={8.5,5.5,4.0,3.0}, heights[]={14.0,9.0,6.6,5.0};
+    NSUInteger cols=MIN(180,MAX(1,(NSUInteger)round(size.width/widths[config.detail])));
+    NSUInteger rows=MIN(210,MAX(1,(NSUInteger)round(size.height/heights[config.detail])));
     NSData *sample=CaptureWindow(source,cols,rows);
     if (!sample) { self.overlay.hidden=YES; return; }
+    if (config.video) sample=[self.videoSampler augment:sample window:source cols:cols rows:rows];
     self.busy=YES;
     NSUInteger generation=self.generation;
     __weak typeof(self) weakSelf=self;
     dispatch_async(self.renderQueue, ^{
         @autoreleasepool {
-            UIImage *image=RenderASCII(sample,cols,rows);
+            UIImage *image=RenderASCII(sample,cols,rows,config);
             dispatch_async(dispatch_get_main_queue(), ^{
                 ZRLiveASCIIController *strongSelf=weakSelf;
                 if (!strongSelf) return;
