@@ -1,6 +1,6 @@
 Package: com.zrazefine.asciioverlay
 Name: ASCIIOverlay
-Version: 3.1.0
+Version: 3.2.0
 Architecture: iphoneos-arm
 Description: Live colored ASCII rendering for UIKit windows.
 Maintainer: ASCIIOverlay

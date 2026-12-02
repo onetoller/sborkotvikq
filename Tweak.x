@@ -6,6 +6,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <CoreVideo/CoreVideo.h>
+#import <ReplayKit/ReplayKit.h>
 #import <stdint.h>
 #import <string.h>
 
@@ -283,6 +284,9 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
 @interface ZRSettingsView : UIViewController
 @property(nonatomic) ZRSettings config;
 @property(nonatomic,copy) NSString *videoDiagnostic;
+@property(nonatomic,copy) NSString *probeDiagnostic;
+@property(nonatomic,strong) UIImage *probePreview;
+@property(nonatomic,copy) void (^probeRequested)(void);
 @property(nonatomic,copy) void (^changed)(ZRSettings);
 @property(nonatomic,copy) void (^closed)(void);
 @property(nonatomic,strong) UIStackView *stack;
@@ -327,6 +331,22 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
     UILabel *diag=[self label:[NSString stringWithFormat:@"Диагностика видео (до открытия меню):\n%@",self.videoDiagnostic?:@"Нет данных. Включите обработку видео и откройте ролик."]];
     diag.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     [self.stack addArrangedSubview:diag];
+    UILabel *probeNote=[self label:@"Тест ReplayKit: временно отключает ASCII-слой, запрашивает системное разрешение и получает несколько кадров в течение 4 секунд. Микрофон не используется. Кадры не сохраняются и не отправляются. После теста снова откройте меню тремя пальцами."];
+    probeNote.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    [self.stack addArrangedSubview:probeNote];
+    UIButton *probe=[UIButton buttonWithType:UIButtonTypeSystem];
+    [probe setTitle:@"Тест ReplayKit (4 сек.)" forState:UIControlStateNormal];
+    [probe addTarget:self action:@selector(runProbe:) forControlEvents:UIControlEventTouchUpInside];
+    [self.stack addArrangedSubview:probe];
+    UILabel *probeResult=[self label:self.probeDiagnostic?:@"ReplayKit: тест ещё не запускался."];
+    [self.stack addArrangedSubview:probeResult];
+    if (self.probePreview) {
+        UIImageView *preview=[[UIImageView alloc] initWithImage:self.probePreview];
+        preview.contentMode=UIViewContentModeScaleAspectFit;
+        preview.backgroundColor=UIColor.blackColor;
+        [self.stack addArrangedSubview:preview];
+        [preview.heightAnchor constraintEqualToConstant:220].active=YES;
+    }
     UIButton *reset=[UIButton buttonWithType:UIButtonTypeSystem]; [reset setTitle:@"Сбросить настройки" forState:UIControlStateNormal]; [reset addTarget:self action:@selector(reset:) forControlEvents:UIControlEventTouchUpInside]; [self.stack addArrangedSubview:reset]; [self syncControls];
 }
 - (void)syncControls {
@@ -342,6 +362,7 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
 }
 - (void)reset:(id)sender { (void)sender; self.config=Defaults(); [self syncControls]; if (self.changed) self.changed(self.config); }
 - (void)done:(id)sender { (void)sender; if (self.closed) self.closed(); }
+- (void)runProbe:(id)sender { (void)sender; if (self.probeRequested) self.probeRequested(); }
 @end
 
 // Отдельное неклавишное окно исключает повторный захват своего ASCII-слоя.
@@ -367,6 +388,15 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
 @property(nonatomic,strong) UIWindow *menuWindow;
 @property(nonatomic,weak) UIWindow *gestureWindow;
 @property(nonatomic,strong) UITapGestureRecognizer *gesture;
+@property(nonatomic,strong) NSUUID *probeToken;
+@property(nonatomic,copy) NSString *probeDiagnostic;
+@property(nonatomic,strong) UIImage *probePreview;
+@property(nonatomic,strong) CIContext *probeContext;
+@property(nonatomic) NSUInteger probeFrames;
+@property(nonatomic) BOOL probeStarted;
+- (void)beginProbe;
+- (void)finishProbe:(NSUUID *)token message:(NSString *)message;
+- (void)cancelProbe;
 - (void)start;
 - (void)stop;
 - (void)tick:(CADisplayLink *)link;
@@ -413,7 +443,7 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
     self.nextFrame=0;
 }
 - (void)openSettings:(UITapGestureRecognizer *)tap {
-    if (tap.state!=UIGestureRecognizerStateRecognized || self.menuWindow) return;
+    if (tap.state!=UIGestureRecognizerStateRecognized || self.menuWindow || self.probeToken) return;
     UIWindow *window=self.gestureWindow; if (!window.windowScene) return;
     [self removeOverlay]; [self.videoSampler reset];
     UIWindow *menu=[[UIWindow alloc] initWithWindowScene:window.windowScene]; menu.frame=window.frame; menu.windowLevel=window.windowLevel+2;
@@ -421,7 +451,95 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
     __weak typeof(self) weakSelf=self;
     vc.changed=^(ZRSettings c) { ZRLiveASCIIController *owner=weakSelf; if (!owner) return; owner.config=c; SaveSettings(c); owner.displayLink.preferredFramesPerSecond=c.enabled?c.fps:10; };
     vc.closed=^{ [weakSelf closeSettings]; };
+    vc.probeDiagnostic=self.probeDiagnostic;
+    vc.probePreview=self.probePreview;
+    vc.probeRequested=^{ [weakSelf beginProbe]; };
     menu.rootViewController=vc; self.menuWindow=menu; [menu makeKeyAndVisible];
+}
+- (void)beginProbe {
+    if (self.probeToken) return;
+    RPScreenRecorder *recorder=RPScreenRecorder.sharedRecorder;
+    self.probePreview=nil;
+    self.probeFrames=0;
+    if (!recorder.available || recorder.recording) {
+        self.probeDiagnostic=@"ReplayKit недоступен или уже используется. Остановите системную запись экрана и повторите тест.";
+        [self closeSettings];
+        return;
+    }
+    NSUUID *token=[NSUUID UUID];
+    self.probeToken=token;
+    self.probeStarted=NO;
+    self.probeDiagnostic=@"ReplayKit: запрос разрешения…";
+    self.probeContext=[CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}];
+    [self closeSettings];
+    [self removeOverlay];
+    [self.videoSampler reset];
+    recorder.microphoneEnabled=NO;
+    recorder.cameraEnabled=NO;
+    __weak typeof(self) weakSelf=self;
+    __block CFTimeInterval last=0;
+    [recorder startCaptureWithHandler:^(CMSampleBufferRef buffer,RPSampleBufferType type,NSError *error) {
+        if (error) {
+            dispatch_async(dispatch_get_main_queue(),^{ [weakSelf finishProbe:token message:[NSString stringWithFormat:@"Ошибка ReplayKit: %@",error.localizedDescription]]; });
+            return;
+        }
+        if (type!=RPSampleBufferTypeVideo || !buffer) return;
+        @synchronized(token) {
+            CFTimeInterval now=CACurrentMediaTime();
+            if (now-last<0.7) return;
+            last=now;
+        }
+        CVPixelBufferRef pixel=CMSampleBufferGetImageBuffer(buffer);
+        if (!pixel) return;
+        CVPixelBufferRetain(pixel);
+        dispatch_async(dispatch_get_main_queue(),^{
+            ZRLiveASCIIController *owner=weakSelf;
+            if (owner && owner.probeToken==token && owner.probeStarted && UIApplication.sharedApplication.applicationState==UIApplicationStateActive) {
+                CIImage *input=[CIImage imageWithCVPixelBuffer:pixel];
+                CGRect rect=input.extent;
+                if (rect.size.width>0 && rect.size.height>0) {
+                    NSUInteger cols=MIN(100,MAX(1,(NSUInteger)round(rect.size.width/12.0)));
+                    NSUInteger rows=MIN(140,MAX(1,(NSUInteger)round(cols*rect.size.height/rect.size.width*12.0/20.0)));
+                    CGImageRef image=[owner.probeContext createCGImage:input fromRect:rect];
+                    if (image) {
+                        NSMutableData *data=[NSMutableData dataWithLength:cols*rows*4];
+                        if (ReadRGBA(image,data.mutableBytes,cols,rows)) {
+                            UIImage *preview=RenderASCII(data,cols,rows,owner.config);
+                            if (preview) { owner.probePreview=preview; owner.probeFrames++; }
+                        }
+                        CGImageRelease(image);
+                    }
+                }
+            }
+            CVPixelBufferRelease(pixel);
+        });
+    } completionHandler:^(NSError *error) {
+        dispatch_async(dispatch_get_main_queue(),^{
+            ZRLiveASCIIController *owner=weakSelf;
+            if (!owner || owner.probeToken!=token) {
+                if (!error && recorder.recording) [recorder stopCaptureWithHandler:^(NSError *ignored){ (void)ignored; }];
+                return;
+            }
+            if (error) { [owner finishProbe:token message:[NSString stringWithFormat:@"ReplayKit не запустился: %@",error.localizedDescription]]; return; }
+            owner.probeStarted=YES;
+            owner.probeDiagnostic=@"ReplayKit: тестовый захват…";
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(4*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ [weakSelf finishProbe:token message:nil]; });
+        });
+    }];
+}
+- (void)finishProbe:(NSUUID *)token message:(NSString *)message {
+    if (!token || self.probeToken!=token) return;
+    BOOL started=self.probeStarted;
+    self.probeToken=nil;
+    self.probeStarted=NO;
+    self.probeContext=nil;
+    self.probeDiagnostic=message?:[NSString stringWithFormat:@"ReplayKit: получено %lu тестовых кадров. Проверьте, видно ли само видео на предпросмотре, а не только интерфейс.",(unsigned long)self.probeFrames];
+    if (started) [RPScreenRecorder.sharedRecorder stopCaptureWithHandler:^(NSError *error){ (void)error; }];
+    self.nextFrame=0;
+}
+- (void)cancelProbe {
+    if (self.probeToken) [self finishProbe:self.probeToken message:@"Тест прерван при уходе из приложения."];
+    self.probePreview=nil;
 }
 - (void)start {
     if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive || self.displayLink) return;
@@ -438,7 +556,7 @@ static UIImage *RenderASCII(NSData *sample, NSUInteger cols, NSUInteger rows, ZR
     [self removeOverlay];
 }
 - (void)tick:(CADisplayLink *)link {
-    if (self.menuWindow) return;
+    if (self.menuWindow || self.probeToken) return;
     UIWindow *source=[self activeSource];
     if (!source || !source.windowScene) { if (self.overlay) [self removeOverlay]; [self attachGesture:nil]; [self.videoSampler reset]; return; }
     [self attachGesture:source];
@@ -510,6 +628,7 @@ static void ScheduleStart(void) {
             NSNotificationCenter *center=NSNotificationCenter.defaultCenter;
             [center addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){ (void)note; ScheduleStart(); }];
             [center addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){ (void)note; [Controller stop]; }];
+            [center addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){ (void)note; [Controller cancelProbe]; }];
             [center addObserverForName:UISceneDidActivateNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){ (void)note; ScheduleStart(); }];
             ScheduleStart();
         });
